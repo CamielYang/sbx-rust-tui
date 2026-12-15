@@ -166,6 +166,35 @@ pub fn fetch_secrets_for(sandboxes: &[Sandbox]) -> Result<Vec<Secret>, String> {
     Ok(secrets)
 }
 
+/// Fresh custom secrets that apply to one sandbox. `sbx secret ls --sandbox`
+/// returns that sandbox's rows only, so the global store is read as well: its
+/// custom secrets apply to every sandbox.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn fetch_custom_secrets_for(sandbox: &str) -> Result<Vec<Secret>, String> {
+    let mut secrets = fetch_secret_scope(None, GLOBAL_SCOPE)?;
+    secrets.extend(fetch_secret_scope(Some(sandbox), sandbox)?);
+    Ok(secrets)
+}
+
+/// Read back the placeholder `sbx secret set-custom` generated for an env key.
+/// The placeholder, not the value typed in the dialog, is what the sandbox
+/// must export for the proxy to substitute it on outbound requests.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn fetch_custom_placeholder(env_key: &str, scope: &str) -> Result<String, String> {
+    let output = App::custom_secret_lookup_command(env_key, scope)
+        .run()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("sbx secret ls exited with {}.", output.status)
+        } else {
+            stderr
+        });
+    }
+    parse_custom_secret_placeholder(&output.stdout)
+}
+
 /// Both `secrets` and `custom_secrets` from one scoped listing. The latter has
 /// no service of its own, but it still belongs to the scope being queried.
 fn parse_secrets(bytes: &[u8], scope: &str) -> Result<Vec<Secret>, String> {
@@ -814,13 +843,31 @@ impl App {
 
         #[cfg(not(test))]
         {
+            let stored_key = env_key.to_owned();
+            let stored_scope = scope.to_owned();
             self.notify_info("Setting custom secret...", None);
             self.jobs
-                .spawn(move || super::workers::JobResult::CustomSecretSet {
+                .spawn(move || super::workers::JobResult::CustomSecretStored {
+                    env_key: stored_key,
+                    scope: stored_scope,
                     success,
                     result: pending.run(),
                 });
         }
+    }
+
+    /// Build the `sbx exec` command that writes one env key/value pair into a
+    /// sandbox's persistent environment. Used for the dialog's set flow.
+    pub(super) fn persist_env_command(env_key: &str, sandbox: &str, value: &str) -> PendingCommand {
+        super::secret_env::persist_env_command(
+            sandbox,
+            &super::secret_env::CustomEnv::new(env_key, value),
+        )
+    }
+
+    /// Build the `sbx exec` command that reloads a sandbox's persistent env.
+    pub(super) fn source_env_command(sandbox: &str) -> PendingCommand {
+        super::secret_env::source_env_command(sandbox)
     }
 
     /// `sbx secret set-custom [--sandbox <scope>] --host <host>... --env <key> --value <secret>`.
@@ -853,7 +900,7 @@ impl App {
 }
 
 /// Escape the characters that would end or expand a double-quoted shell word.
-fn shell_double_quoted(value: &str) -> String {
+pub(super) fn shell_double_quoted(value: &str) -> String {
     let mut escaped = String::new();
     for character in value.chars() {
         if matches!(character, '\\' | '"' | '$' | '`') {

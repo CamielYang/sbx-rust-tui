@@ -2,6 +2,7 @@
 //! workflows live in child modules; they can still reach `App`'s private
 //! fields, so no getter churn is needed to split them out.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -16,6 +17,7 @@ mod policy;
 mod ports;
 mod ports_flow;
 mod sandbox;
+mod secret_env;
 mod secret_form;
 mod secrets;
 mod service_catalog;
@@ -130,6 +132,9 @@ pub struct App {
     secret_form: Option<SecretForm>,
     custom_secret_form: Option<CustomSecretForm>,
     pending_action: Option<PendingAction>,
+    /// Env keys this session has written into each sandbox's persistent file,
+    /// so a later sync can also remove exports for deleted custom secrets.
+    managed_env_keys: HashMap<String, Vec<String>>,
     pending_external: Option<PendingCommand>,
     creation: Option<workers::Creation>,
     spinner_index: usize,
@@ -151,6 +156,12 @@ pub struct App {
     /// In tests, setting a secret records the command instead of running `sbx`.
     #[cfg(test)]
     set_for_test: Option<String>,
+    /// In tests, the `sbx exec` commands that load custom-secret env keys.
+    #[cfg(test)]
+    custom_env_commands_for_test: Vec<String>,
+    /// In tests, the sandboxes asked for an env sync.
+    #[cfg(test)]
+    env_sync_targets_for_test: Vec<String>,
     /// In tests, the `sbx policy init` command the setup dialog selected.
     #[cfg(test)]
     policy_command_for_test: Option<String>,
@@ -189,6 +200,7 @@ impl App {
             secret_form: None,
             custom_secret_form: None,
             pending_action: None,
+            managed_env_keys: HashMap::new(),
             pending_external: None,
             creation: None,
             spinner_index: 0,
@@ -205,6 +217,10 @@ impl App {
             deleted_for_test: None,
             #[cfg(test)]
             set_for_test: None,
+            #[cfg(test)]
+            custom_env_commands_for_test: Vec::new(),
+            #[cfg(test)]
+            env_sync_targets_for_test: Vec::new(),
             #[cfg(test)]
             policy_command_for_test: None,
             #[cfg(test)]
@@ -558,6 +574,48 @@ impl App {
             result: fetch_secrets_for(&sandboxes),
             announce,
         });
+    }
+
+    /// Queue a fresh `sbx secret ls` for one sandbox and write every custom
+    /// secret placeholder to its persistent env file. A running sandbox is
+    /// sourced immediately; a stopped one only needs the file for next start.
+    pub fn sync_sandbox_env(&mut self, sandbox: &str, running: bool) {
+        #[cfg(test)]
+        {
+            let _ = running;
+            self.env_sync_targets_for_test.push(sandbox.to_owned());
+        }
+        #[cfg(not(test))]
+        {
+            let name = sandbox.to_owned();
+            let previous = self
+                .managed_env_keys
+                .get(&name)
+                .cloned()
+                .unwrap_or_default();
+            self.jobs
+                .spawn(move || secret_env::sync_job(name, previous, running));
+        }
+    }
+
+    /// Sandboxes that are already active get the current placeholders without
+    /// a restart. Called on startup and after secret changes.
+    pub fn sync_running_sandbox_envs(&mut self) {
+        let targets: Vec<(String, bool)> = self
+            .sandboxes
+            .iter()
+            .filter(|sandbox| sandbox.is_running())
+            .map(|sandbox| (sandbox.name.clone(), true))
+            .collect();
+        for (name, running) in targets {
+            self.sync_sandbox_env(&name, running);
+        }
+    }
+
+    #[cfg(test)]
+    fn record_custom_env_commands(&mut self, commands: &[String]) {
+        self.custom_env_commands_for_test
+            .extend(commands.iter().cloned());
     }
 
     /// A row's Delete button only asks for confirmation; the CLI runs once the

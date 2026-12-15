@@ -160,6 +160,24 @@ impl App {
         self.set_for_test.take()
     }
 
+    /// The `sbx exec` commands that wrote custom-secret env keys into sandboxes.
+    pub fn take_custom_env_commands_for_test(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.custom_env_commands_for_test)
+    }
+
+    /// The sandboxes asked to sync their persistent env file.
+    pub fn take_env_sync_targets_for_test(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.env_sync_targets_for_test)
+    }
+
+    /// Env keys this session believes are in a sandbox's persistent file.
+    pub fn managed_env_keys_for_test(&self, sandbox: &str) -> Vec<String> {
+        self.managed_env_keys
+            .get(sandbox)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Make the pre-set `sbx secret ls` lookup report an existing secret, so
     /// the overwrite confirmation can be exercised without shelling out.
     pub fn set_secret_exists_for_test(&mut self, exists: bool) {

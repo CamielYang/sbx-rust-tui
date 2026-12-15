@@ -178,8 +178,25 @@ impl App {
 
     #[cfg_attr(test, allow(dead_code))]
     fn start_sandbox(&mut self, name: &str) {
-        let command = Self::start_command(name);
-        self.run_sbx(command, format!("Sandbox '{name}' started."));
+        // Starting is also when a stopped sandbox receives its custom-secret
+        // placeholders: the worker follows the CLI start with an env sync.
+        #[cfg(not(test))]
+        {
+            let command = Self::start_command(name);
+            let sandbox = name.to_owned();
+            let success = format!("Sandbox '{sandbox}' started.");
+            self.notify_info(format!("Starting sandbox '{name}'..."), None);
+            self.jobs
+                .spawn(move || super::workers::JobResult::SandboxStarted {
+                    name: sandbox,
+                    success,
+                    result: command.run(),
+                });
+        }
+        #[cfg(test)]
+        {
+            let _ = name;
+        }
     }
 
     /// `sbx` has no standalone start verb. `run --name` re-attaches to the

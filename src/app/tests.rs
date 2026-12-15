@@ -1221,7 +1221,9 @@ fn setting_a_scoped_custom_secret_passes_the_sandbox_flag() {
 
     assert_eq!(
         app.take_set_for_test().as_deref(),
-        Some("sbx secret set-custom --sandbox alpha --host *.example.com --env API_KEY --value test")
+        Some(
+            "sbx secret set-custom --sandbox alpha --host *.example.com --env API_KEY --value test"
+        )
     );
     assert!(app.message().contains("API_KEY"));
 }
@@ -1688,4 +1690,115 @@ fn secret_delete_is_skipped_when_the_row_is_gone() {
         app.message(),
         "Secret is no longer listed; action cancelled."
     );
+}
+
+#[test]
+fn only_running_sandboxes_are_synced_at_startup() {
+    let mut app = App::with_sandbox_statuses(&[("alpha", "running"), ("beta", "stopped")]);
+    app.sync_running_sandbox_envs();
+
+    assert_eq!(app.take_env_sync_targets_for_test(), ["alpha"]);
+}
+
+#[test]
+fn a_generated_placeholder_is_written_and_sourced_in_running_sandboxes() {
+    let mut app = App::with_sandbox_statuses(&[("alpha", "running"), ("beta", "stopped")]);
+    app.queue_job_result_for_test(JobResult::CustomSecretPlaceholder {
+        env_key: "API_KEY".to_owned(),
+        scope: GLOBAL_SCOPE.to_owned(),
+        result: Ok("sbx-cs-123".to_owned()),
+    });
+    app.poll_jobs();
+
+    assert_eq!(
+        app.take_custom_env_commands_for_test(),
+        [
+            r#"sbx exec alpha bash -c 'tmp=$(mktemp /tmp/sbx-env.XXXXXX) && sed "/^export API_KEY=/d" /etc/sandbox-persistent.sh > "$tmp" && cat "$tmp" > /etc/sandbox-persistent.sh && echo "export API_KEY=sbx-cs-123" >> /etc/sandbox-persistent.sh && rm -f "$tmp"'"#,
+            "sbx exec alpha bash -c 'source /etc/sandbox-persistent.sh'",
+        ]
+    );
+}
+
+#[test]
+fn a_scoped_placeholder_only_touches_that_running_sandbox() {
+    let mut app = App::with_sandboxes(&["alpha", "beta"]);
+    app.queue_job_result_for_test(JobResult::CustomSecretPlaceholder {
+        env_key: "TEST_KEY".to_owned(),
+        scope: "beta".to_owned(),
+        result: Ok("sbx-cs-beta".to_owned()),
+    });
+    app.poll_jobs();
+
+    let commands = app.take_custom_env_commands_for_test();
+    assert_eq!(commands.len(), 2);
+    assert!(commands[0].starts_with("sbx exec beta bash -c 'tmp=$(mktemp /tmp/sbx-env.XXXXXX)"));
+    assert!(commands[0].contains("export TEST_KEY=sbx-cs-beta"));
+    assert_eq!(
+        commands[1],
+        "sbx exec beta bash -c 'source /etc/sandbox-persistent.sh'"
+    );
+}
+
+#[test]
+fn a_failed_placeholder_lookup_reports_why_the_env_was_not_loaded() {
+    let mut app = App::with_sandboxes(&["alpha"]);
+    app.queue_job_result_for_test(JobResult::CustomSecretPlaceholder {
+        env_key: "API_KEY".to_owned(),
+        scope: "alpha".to_owned(),
+        result: Err("placeholder not found".to_owned()),
+    });
+    app.poll_jobs();
+
+    assert!(app.take_custom_env_commands_for_test().is_empty());
+    assert!(app.message().contains("Could not load env key 'API_KEY'"));
+    assert!(app.message().contains("placeholder not found"));
+}
+
+#[test]
+fn an_env_sync_result_tracks_the_keys_and_reports_failures() {
+    use super::secret_env::CustomEnv;
+
+    let mut app = App::with_sandboxes(&["alpha"]);
+    app.queue_job_result_for_test(JobResult::SandboxEnvSynced {
+        sandbox: "alpha".to_owned(),
+        commands: vec!["sbx exec alpha bash -c 'source /etc/sandbox-persistent.sh'".to_owned()],
+        result: Ok(vec![CustomEnv::new("API_KEY", "sbx-cs-123")]),
+    });
+    app.poll_jobs();
+
+    assert_eq!(app.managed_env_keys_for_test("alpha"), ["API_KEY"]);
+    assert_eq!(
+        app.take_custom_env_commands_for_test(),
+        ["sbx exec alpha bash -c 'source /etc/sandbox-persistent.sh'"]
+    );
+
+    app.queue_job_result_for_test(JobResult::SandboxEnvSynced {
+        sandbox: "alpha".to_owned(),
+        commands: Vec::new(),
+        result: Err("sbx exec failed".to_owned()),
+    });
+    app.poll_jobs();
+    assert!(app.message().contains("Could not load custom secret env"));
+}
+
+#[test]
+fn starting_and_deleting_refresh_the_guest_environment() {
+    let mut app = App::with_sandbox_statuses(&[("alpha", "stopped")]);
+    app.queue_job_result_for_test(JobResult::SandboxStarted {
+        name: "alpha".to_owned(),
+        success: "Sandbox 'alpha' started.".to_owned(),
+        result: Ok(fake_output(true, "")),
+    });
+    app.poll_jobs();
+
+    assert_eq!(app.take_env_sync_targets_for_test(), ["alpha"]);
+    assert!(app.message().contains("Sandbox 'alpha' started."));
+
+    app.apply_statuses(vec![Sandbox::new("alpha".to_owned(), "running".to_owned())]);
+    app.queue_job_result_for_test(JobResult::SecretDelete {
+        name: "github".to_owned(),
+        result: Ok(fake_output(true, "")),
+    });
+    app.poll_jobs();
+    assert_eq!(app.take_env_sync_targets_for_test(), ["alpha"]);
 }
